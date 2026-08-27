@@ -26,7 +26,13 @@ export type OptInFeatures =
   | 'isracard-amex:skipAdditionalTransactionInformation'
   | 'mizrahi:pendingIfNoIdentifier'
   | 'mizrahi:pendingIfHasGenericDescription'
-  | 'mizrahi:pendingIfTodayTransaction';
+  | 'mizrahi:pendingIfTodayTransaction'
+  /**
+   * Scrape the foreign currency (מט"ח) accounts in addition to the ILS checking account.
+   * Each currency is returned as its own account, with `currency` set and an accountNumber
+   * of the form `<checking account number>-<currency>` (e.g. `123-456789-USD`).
+   */
+  | 'mizrahi:foreignCurrencyAccounts';
 
 export interface FutureDebit {
   amount: number;

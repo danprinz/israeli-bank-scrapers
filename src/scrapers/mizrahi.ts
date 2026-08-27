@@ -74,6 +74,78 @@ type MoreDetails = {
   memo: string | undefined;
 };
 
+/** One currency held in the foreign currency (מט"ח) account, with its balance. */
+interface ScrapedForeignCurrencyBalance {
+  /** Balance in the currency itself, e.g. '1661.28' for USD. */
+  ITRAT_FCR_BOOKED: string;
+  ITRAT_FCR_PENDING: string;
+  /** Internal currency code, e.g. '1' for USD. Joins to the transaction rows. */
+  MATBEA_CODE: string;
+  MATBEA_NAME: string;
+  MATBEA_SHORT_NAME: string;
+  /** ISO currency code, e.g. 'USD'. */
+  MATBEA_SYMBOL: string;
+  /** The same balance converted to ILS. */
+  ITRA_NIS: string;
+  KVUTZAT_CHESHBON_CODE: string;
+  KVUTZAT_CHESHBON_NAME: string;
+}
+
+interface ScrapedForeignCurrencyTransaction {
+  TRANSACTION_DATE: string;
+  /** Value date. */
+  ERECH_DATE: string;
+  TEUR_TNUA_DESC: string;
+  SUG_ISKA_CODE: string;
+  SUG_ISKA_DESC: string;
+  ASMACHTA: string;
+  /** Signed amount in the transaction's currency, e.g. '-3.28'. */
+  TNUA_AMT: string;
+  /** Running balance after the transaction. */
+  ITRA_CURRENT_AMT: string;
+  NE_ID_NUM: string;
+  ISKA_RATE: string;
+  MATBEA_CODE: string;
+  KABAH_CODE: string;
+  KABAH_NAME: string;
+  SWIFT_ID: string;
+  TNUA_NUM: string;
+  /** Security name, when the transaction relates to one (e.g. a dividend). */
+  NE_NAME: string | null;
+}
+
+/** Pending rows carry a subset of the fields, and lack a description. */
+interface ScrapedForeignCurrencyPendingTransaction {
+  TRANSACTION_DATE: string;
+  ERECH_DATE: string;
+  SUG_ISKA_CODE: string;
+  SUG_ISKA_DESC: string;
+  TNUA_AMT: string;
+  ASMACHTA: string;
+  ITRA_CURRENT_AMT: string;
+  MATBEA_CODE: string;
+  TNUA_NUM: string;
+  KABAH_CODE: string;
+  KABAH_NAME: string;
+}
+
+interface ScrapedForeignCurrencyResult {
+  body: {
+    table: {
+      rows: {
+        RET_CODE: string;
+        RET_MESSAGE: string;
+        ITRAT_FCR_NIS_BOOKED: string;
+        ITRAT_FCR_NIS_PENDING: string;
+        FCR_AGG_DATA_ARR: ScrapedForeignCurrencyBalance[];
+        FCR_TRANS_DATA_ARR: ScrapedForeignCurrencyTransaction[];
+        FCR_PENDING_TRANS_ARR: ScrapedForeignCurrencyPendingTransaction[];
+      };
+      isHasMoreRows: boolean;
+    };
+  };
+}
+
 const BASE_WEBSITE_URL = 'https://www.mizrahi-tefahot.co.il';
 const LOGIN_URL = `${BASE_WEBSITE_URL}/login/index.html#/auth-page-he`;
 const BASE_APP_URL = 'https://mto.mizrahi-tefahot.co.il';
@@ -84,6 +156,13 @@ const TRANSACTIONS_REQUEST_URLS = [
   `${BASE_APP_URL}/OnlinePilot/api/SkyOSH/get428Index`,
   `${BASE_APP_URL}/Online/api/SkyOSH/get428Index`,
 ];
+const FOREIGN_CURRENCY_REQUEST_PATH = '/api/mth/getMatachTnuotYetrot';
+const TRANSACTIONS_REQUEST_PATH = '/api/SkyOSH/get428Index';
+/** `codeMatbea` sentinel that asks the server for every currency at once. */
+const ALL_CURRENCIES_CODE = '999';
+/** `RET_CODE` value the foreign currency endpoint returns on success (`RET_MESSAGE` is then 'תקין'). */
+const FOREIGN_CURRENCY_SUCCESS_CODE = '1';
+const FOREIGN_CURRENCY_DATE_FORMAT = 'YYYY-MM-DD HH:mm:ss';
 const PENDING_TRANSACTIONS_PAGE = '/osh/legacy/legacy-Osh-p420';
 const PENDING_TRANSACTIONS_IFRAME = 'p420.aspx';
 const MORE_DETAILS_URL = `${BASE_APP_URL}/Online/api/OSH/getMaherBerurimSMF`;
@@ -199,14 +278,25 @@ function createHeadersFromRequest(request: HTTPRequest) {
   };
 }
 
-function getTransactionIdentifier(row: ScrapedTransaction): string | number | undefined {
-  if (!row.MC02AsmahtaMekoritEZ) {
+/**
+ * A single asmachta can cover several transactions, distinguished only by their transaction number,
+ * so the number is appended whenever it is not the first of its group.
+ */
+function buildTransactionIdentifier(
+  asmachta: string,
+  transactionNumber: string | number | null | undefined,
+): string | number | undefined {
+  if (!asmachta) {
     return undefined;
   }
-  if (row.TransactionNumber && String(row.TransactionNumber) !== '1') {
-    return `${row.MC02AsmahtaMekoritEZ}-${row.TransactionNumber}`;
+  if (transactionNumber && String(transactionNumber) !== '1') {
+    return `${asmachta}-${transactionNumber}`;
   }
-  return parseInt(row.MC02AsmahtaMekoritEZ, 10);
+  return parseInt(asmachta, 10);
+}
+
+function getTransactionIdentifier(row: ScrapedTransaction): string | number | undefined {
+  return buildTransactionIdentifier(row.MC02AsmahtaMekoritEZ, row.TransactionNumber);
 }
 
 async function convertTransactions(
@@ -274,6 +364,146 @@ async function extractPendingTransactions(page: Frame): Promise<Transaction[]> {
     }));
 }
 
+function convertForeignCurrencyTransaction(
+  row: ScrapedForeignCurrencyTransaction | ScrapedForeignCurrencyPendingTransaction,
+  currency: string,
+  status: TransactionStatuses,
+  options?: ScraperOptions,
+): Transaction {
+  const txnDate = moment(row.TRANSACTION_DATE, FOREIGN_CURRENCY_DATE_FORMAT).toISOString();
+  const valueDate = moment(row.ERECH_DATE, FOREIGN_CURRENCY_DATE_FORMAT);
+  const amount = parseFloat(row.TNUA_AMT);
+
+  // Pending rows carry no description, so fall back to the transaction type description.
+  const description = ('TEUR_TNUA_DESC' in row ? row.TEUR_TNUA_DESC : '') || row.SUG_ISKA_DESC || '';
+  // Security-related movements (dividends, withholding tax) name the security they came from.
+  const securityName = 'NE_NAME' in row ? row.NE_NAME : undefined;
+
+  const result: Transaction = {
+    type: TransactionTypes.Normal,
+    identifier: buildTransactionIdentifier(row.ASMACHTA, row.TNUA_NUM),
+    date: txnDate,
+    processedDate: valueDate.isValid() ? valueDate.toISOString() : txnDate,
+    originalAmount: amount,
+    originalCurrency: currency,
+    chargedAmount: amount,
+    description,
+    memo: securityName || undefined,
+    status,
+  };
+
+  if (options?.includeRawTransaction) {
+    result.rawTransaction = getRawTransaction(row);
+  }
+
+  return result;
+}
+
+/**
+ * The pending array always contains at least one row, and contains a single all-empty placeholder
+ * row when there is nothing pending, so rows without a usable date and amount are dropped.
+ */
+function isPopulatedForeignCurrencyRow(
+  row: ScrapedForeignCurrencyTransaction | ScrapedForeignCurrencyPendingTransaction,
+): boolean {
+  return (
+    moment(row.TRANSACTION_DATE, FOREIGN_CURRENCY_DATE_FORMAT).isValid() && Number.isFinite(parseFloat(row.TNUA_AMT))
+  );
+}
+
+/**
+ * Fetches the foreign currency (מט"ח) account, which lives on its own page but is served by the same
+ * session and the same `mizrahixsrftoken` as the checking account, so the request can be issued
+ * directly rather than by navigating the SPA.
+ *
+ * The endpoint is scoped server-side to the currently selected account, so this must be called while
+ * the account it belongs to is the selected one.
+ *
+ * Each currency held becomes its own account, following the convention used for Hapoalim forex
+ * accounts: `<checking account number>-<currency>`, with `currency` set on the account.
+ */
+async function fetchForeignCurrencyAccounts(
+  page: Page,
+  accountNumber: string,
+  transactionsRequestUrl: string,
+  apiHeaders: Record<string, string>,
+  options: ScraperOptions,
+): Promise<TransactionsAccount[]> {
+  // Derived from the checking account's URL so that both the 'Online' and 'OnlinePilot' variants work.
+  const url = transactionsRequestUrl.replace(TRANSACTIONS_REQUEST_PATH, FOREIGN_CURRENCY_REQUEST_PATH);
+  const startMoment = getStartMoment(options.startDate);
+  const data = {
+    codeMatbea: ALL_CURRENCIES_CODE,
+    startDate: startMoment.format(DATE_FORMAT),
+    endDate: moment().format(DATE_FORMAT),
+  };
+
+  debug('fetching foreign currency accounts from %s with %o', url, data);
+  const response = await fetchPostWithinPage<ScrapedForeignCurrencyResult>(page, url, data, apiHeaders);
+
+  const rows = response?.body?.table?.rows;
+  if (!rows) {
+    throw new Error('Foreign currency response is missing its table rows');
+  }
+  if (rows.RET_CODE !== FOREIGN_CURRENCY_SUCCESS_CODE) {
+    throw new Error(`Error fetching foreign currency transactions. Response message: ${rows.RET_MESSAGE || ''}`);
+  }
+  if (response?.body.table.isHasMoreRows) {
+    debug('WARNING: the foreign currency response reports more rows than were returned');
+  }
+
+  const balances = rows.FCR_AGG_DATA_ARR || [];
+  const completed = (rows.FCR_TRANS_DATA_ARR || []).filter(isPopulatedForeignCurrencyRow);
+  const pending = (rows.FCR_PENDING_TRANS_ARR || []).filter(isPopulatedForeignCurrencyRow);
+  debug('found %d currencies, %d transactions, %d pending', balances.length, completed.length, pending.length);
+
+  const accounts: TransactionsAccount[] = [];
+
+  for (const currencyBalance of balances) {
+    const currency = currencyBalance.MATBEA_SYMBOL;
+    if (!currency) {
+      debug('skipping currency code %s which has no ISO symbol', currencyBalance.MATBEA_CODE);
+      continue;
+    }
+
+    const balance = parseFloat(currencyBalance.ITRAT_FCR_BOOKED);
+    const byCurrency = (row: { MATBEA_CODE: string }) => row.MATBEA_CODE === currencyBalance.MATBEA_CODE;
+
+    const txns = [
+      ...completed
+        .filter(byCurrency)
+        .map(row => convertForeignCurrencyTransaction(row, currency, TransactionStatuses.Completed, options)),
+      ...pending
+        .filter(byCurrency)
+        .map(row => convertForeignCurrencyTransaction(row, currency, TransactionStatuses.Pending, options)),
+    ];
+
+    // The bank reports every currency it can hold, so skip the ones that are not actually in use.
+    if (balance === 0 && txns.length === 0) {
+      debug('skipping %s (zero balance and no transactions)', currency);
+      continue;
+    }
+
+    // Mirrors the checking account workaround: the API returns transactions before the requested date.
+    const txnsAfterStartDate = txns.filter(txn => moment(txn.date).isSameOrAfter(startMoment));
+
+    accounts.push({
+      accountNumber: `${accountNumber}-${currency}`,
+      currency,
+      balance,
+      txns: txnsAfterStartDate,
+    });
+    debug(
+      'added foreign currency account %s-%s with %d transactions',
+      accountNumber,
+      currency,
+      txnsAfterStartDate.length,
+    );
+  }
+
+  return accounts;
+}
+
 async function postLogin(page: Page) {
   await Promise.race([
     waitUntilElementFound(page, afterLoginSelector),
@@ -310,7 +540,7 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
         }
 
         await this.page.$eval(`${accountDropDownItemSelector}:nth-child(${i + 1})`, el => (el as HTMLElement).click());
-        results.push(await this.fetchAccount());
+        results.push(...(await this.fetchAccount()));
       }
 
       return {
@@ -353,13 +583,17 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
       throw new Error('Account number not found');
     }
 
-    const [response, apiHeaders] = await Promise.any(
+    const [response, apiHeaders, requestUrl] = await Promise.any(
       TRANSACTIONS_REQUEST_URLS.map(async url => {
         const request = await this.page.waitForRequest(url);
         const data = createDataFromRequest(request, this.options.startDate);
         const headers = createHeadersFromRequest(request);
 
-        return [await fetchPostWithinPage<ScrapedTransactionsResult>(this.page, url, data, headers), headers] as const;
+        return [
+          await fetchPostWithinPage<ScrapedTransactionsResult>(this.page, url, data, headers),
+          headers,
+          url,
+        ] as const;
       }),
     );
 
@@ -392,11 +626,30 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
     const pendingTxn = await this.getPendingTransactions();
     const allTxn = oshTxnAfterStartDate.concat(pendingTxn);
 
-    return {
+    const oshAccount: TransactionsAccount = {
       accountNumber,
       txns: allTxn,
       balance: +response.body.fields?.Yitra,
     };
+
+    if (!this.options.optInFeatures?.includes('mizrahi:foreignCurrencyAccounts')) {
+      return [oshAccount];
+    }
+
+    try {
+      const foreignCurrencyAccounts = await fetchForeignCurrencyAccounts(
+        this.page,
+        accountNumber,
+        requestUrl,
+        apiHeaders,
+        this.options,
+      );
+      return [oshAccount, ...foreignCurrencyAccounts];
+    } catch (e) {
+      // Never let the foreign currency accounts break the checking account scrape.
+      debug('failed to fetch foreign currency accounts: %s', (e as Error).message);
+      return [oshAccount];
+    }
   }
 
   private shouldMarkAsPending(txn: Transaction): boolean {
