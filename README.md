@@ -325,6 +325,37 @@ const credentials = {
 ```
 This scraper supports fetching transaction from up to one year.
 
+### Foreign currency accounts
+
+By default only the ILS checking account (עובר ושב) is scraped. Enabling the
+`mizrahi:foreignCurrencyAccounts` opt-in feature additionally scrapes the foreign currency (מט"ח)
+account that lives under the same login:
+
+```node
+const scraper = createScraper({
+  companyId: CompanyTypes.mizrahi,
+  startDate,
+  optInFeatures: ['mizrahi:foreignCurrencyAccounts'],
+});
+```
+
+Each currency held is returned as its own account, alongside the ILS accounts:
+
+```json
+{
+  "accountNumber": "123-456789-USD",
+  "currency": "USD",
+  "balance": 1661.28,
+  "txns": [{ "originalCurrency": "USD", "chargedAmount": -3.28, "...": "..." }]
+}
+```
+
+Notes:
+- `balance` and the transaction amounts are in the account's own currency, not converted to ILS.
+- Currencies with both a zero balance and no transactions are omitted.
+- If the foreign currency accounts cannot be fetched, the checking account results are still
+  returned, and the failure is reported on the `israeli-bank-scrapers:mizrahi` debug channel.
+
 ## Beinleumi & Massad
 These scrapers are essentially identical and expect the following credentials object:
 ```node

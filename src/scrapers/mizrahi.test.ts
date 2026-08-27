@@ -1,13 +1,16 @@
 import MizrahiScraper, { getTransactionIdentifier } from './mizrahi';
 import { maybeTestCompanyAPI, extendAsyncTimeout, getTestsConfig, exportTransactions } from '../tests/tests-utils';
 import { SCRAPERS } from '../definitions';
-import { ISO_DATE_REGEX } from '../constants';
+import { ISO_DATE_REGEX, SHEKEL_CURRENCY } from '../constants';
+import { getDebug } from '../helpers/debug';
 import { LoginResults } from './base-scraper-with-browser';
 import { type TransactionsAccount } from '../transactions';
 import debug from 'debug';
 import { type ScraperOptions } from './interface';
 
-debug.enable('israeli-bank-scrapers:mizrahi');
+debug.enable('israeli-bank-scrapers:mizrahi*');
+
+const testDebug = getDebug('mizrahi-test');
 
 const COMPANY_ID = 'mizrahi'; // TODO this property should be hard-coded in the provider
 const testsConfig = getTestsConfig();
@@ -48,6 +51,7 @@ describe('Mizrahi scraper', () => {
         'mizrahi:pendingIfHasGenericDescription',
         'mizrahi:pendingIfHasGenericDescriptionWithDate',
         'mizrahi:pendingIfTodayTransaction',
+        'mizrahi:foreignCurrencyAccounts',
       ],
       companyId: COMPANY_ID,
     };
@@ -65,6 +69,29 @@ describe('Mizrahi scraper', () => {
     expect(account.txns[0].date).toMatch(ISO_DATE_REGEX);
 
     exportTransactions(COMPANY_ID, result.accounts || []);
+
+    // Validate foreign currency accounts if they exist
+    const foreignCurrencyAccounts = result.accounts?.filter(a => a.currency && a.currency !== SHEKEL_CURRENCY);
+
+    testDebug('Total accounts:', result.accounts?.length);
+    testDebug('Foreign currency accounts found:', foreignCurrencyAccounts?.length);
+
+    if (foreignCurrencyAccounts && foreignCurrencyAccounts.length > 0) {
+      foreignCurrencyAccounts.forEach(account => {
+        testDebug(`  - Account: ${account.accountNumber}, Currency: ${account.currency}, Balance: ${account.balance}`);
+
+        expect(account.accountNumber).toMatch(new RegExp(`-${account.currency}$`));
+        expect(account.balance).toBeDefined();
+        expect(account.txns).toBeDefined();
+        // Every transaction must be denominated in the account's own currency.
+        account.txns.forEach(txn => {
+          expect(txn.originalCurrency).toBe(account.currency);
+          expect(txn.date).toMatch(ISO_DATE_REGEX);
+        });
+      });
+    } else {
+      testDebug('No foreign currency accounts found - expected if the test account holds no foreign currency');
+    }
   });
 });
 
