@@ -330,4 +330,4 @@ class BaseScraperWithBrowser<TCredentials extends ScraperCredentials> extends Ba
   }
 }
 
-export { BaseScraperWithBrowser };
+export { BaseScraperWithBrowser, getKeyByValue };

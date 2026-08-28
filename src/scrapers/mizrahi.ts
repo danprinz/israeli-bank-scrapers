@@ -9,6 +9,7 @@ import {
 } from '../helpers/elements-interactions';
 import { fetchPostWithinPage } from '../helpers/fetch';
 import { waitForUrl } from '../helpers/navigation';
+import { TimeoutError } from '../helpers/waiting';
 import { type Transaction, TransactionStatuses, TransactionTypes, type TransactionsAccount } from '../transactions';
 import { BaseScraperWithBrowser, LoginResults, type PossibleLoginResults } from './base-scraper-with-browser';
 import { ScraperErrorTypes } from './errors';
@@ -166,7 +167,12 @@ const FOREIGN_CURRENCY_DATE_FORMAT = 'YYYY-MM-DD HH:mm:ss';
 const PENDING_TRANSACTIONS_PAGE = '/osh/legacy/legacy-Osh-p420';
 const PENDING_TRANSACTIONS_IFRAME = 'p420.aspx';
 const MORE_DETAILS_URL = `${BASE_APP_URL}/Online/api/OSH/getMaherBerurimSMF`;
-const CHANGE_PASSWORD_URL = /https:\/\/www\.mizrahi-tefahot\.co\.il\/login\/index\.html#\/change-pass/;
+/**
+ * A forced password change lands on the login SPA's `change` route, whose children are
+ * `#/change/pass-he`, `#/change/pass-en` and the matching `end-pass-*` confirmation pages.
+ * The older `#/change-pass` spelling is kept as an alternative in case an older bundle is served.
+ */
+const CHANGE_PASSWORD_URL = /https:\/\/www\.mizrahi-tefahot\.co\.il\/login\/[^#]*#\/change(-pass|\/|$)/;
 const DATE_FORMAT = 'DD/MM/YYYY';
 const MAX_ROWS_PER_REQUEST = 10000000000;
 
@@ -504,12 +510,39 @@ async function fetchForeignCurrencyAccounts(
   return accounts;
 }
 
-async function postLogin(page: Page) {
-  await Promise.race([
-    waitUntilElementFound(page, afterLoginSelector),
-    waitUntilElementFound(page, invalidPasswordSelector),
-    waitForUrl(page, CHANGE_PASSWORD_URL),
-  ]);
+/** Puppeteer's own default, used when the caller did not configure `defaultTimeout`. */
+const DEFAULT_POST_LOGIN_TIMEOUT = 30000;
+
+export const POST_LOGIN_TIMEOUT_MESSAGE =
+  'timed out waiting for any of: post-login element, invalid-password element, change-password url';
+
+/**
+ * Waits for whichever of the three post-login outcomes the site produces first.
+ *
+ * All three waits share one timeout, so none of them can win on the clock alone, and the wait
+ * settles on the first one to *succeed* rather than the first one to settle, so a wait that merely
+ * timed out can no longer present itself as the outcome. When all three fail, the error names all
+ * three rather than naming one of them as though it were the diagnosis.
+ *
+ * The url wait reads `page.url()` rather than `window.location.href`: puppeteer updates the frame
+ * url on within-document navigations, so it does observe this site's hash routes, and unlike an
+ * in-page evaluation it cannot fail transiently while the page is navigating.
+ */
+export async function postLogin(page: Page, timeout = DEFAULT_POST_LOGIN_TIMEOUT) {
+  try {
+    await Promise.any([
+      waitUntilElementFound(page, afterLoginSelector, false, timeout),
+      waitUntilElementFound(page, invalidPasswordSelector, false, timeout),
+      waitForUrl(page, CHANGE_PASSWORD_URL, timeout),
+    ]);
+  } catch (e) {
+    // The individual failures only name the selector or url that was waited for, never page content.
+    const reasons = (e instanceof AggregateError ? e.errors : [e]).map((reason: unknown) =>
+      reason instanceof Error ? reason.message : String(reason),
+    );
+    debug('post login: every wait failed: %o', reasons);
+    throw new TimeoutError(POST_LOGIN_TIMEOUT_MESSAGE);
+  }
 }
 
 type ScraperSpecificCredentials = { username: string; password: string };
@@ -521,7 +554,7 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
       fields: createLoginFields(credentials),
       submitButtonSelector,
       checkReadiness: async () => waitUntilElementDisappear(this.page, loginSpinnerSelector),
-      postAction: async () => postLogin(this.page),
+      postAction: async () => postLogin(this.page, this.options.defaultTimeout),
       possibleResults: getPossibleLoginResults(this.page),
     };
   }

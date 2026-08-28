@@ -1,12 +1,15 @@
-import MizrahiScraper from './mizrahi';
+import MizrahiScraper, { POST_LOGIN_TIMEOUT_MESSAGE, postLogin } from './mizrahi';
 import { maybeTestCompanyAPI, extendAsyncTimeout, getTestsConfig, exportTransactions } from '../tests/tests-utils';
-import { SCRAPERS } from '../definitions';
+import { CompanyTypes, SCRAPERS } from '../definitions';
 import { ISO_DATE_REGEX, SHEKEL_CURRENCY } from '../constants';
 import { getDebug } from '../helpers/debug';
-import { LoginResults } from './base-scraper-with-browser';
+import { getKeyByValue, LoginResults } from './base-scraper-with-browser';
 import { type TransactionsAccount } from '../transactions';
 import debug from 'debug';
 import { type ScraperOptions } from './interface';
+import { type Page } from 'puppeteer';
+import { getCurrentUrl } from '../helpers/navigation';
+import { TimeoutError } from '../helpers/waiting';
 
 debug.enable('israeli-bank-scrapers:mizrahi*');
 
@@ -92,5 +95,135 @@ describe('Mizrahi scraper', () => {
     } else {
       testDebug('No foreign currency accounts found - expected if the test account holds no foreign currency');
     }
+  });
+});
+
+const afterLoginSelector = '#dropdownBasic';
+const invalidPasswordSelector = 'a[href*="https://sc.mizrahi-tefahot.co.il/SCServices/SC/P010.aspx"]';
+const LOGIN_PAGE_URL = 'https://www.mizrahi-tefahot.co.il/login/index.html#/main/auth-page-he';
+const CHANGE_PASSWORD_PAGE_URL = 'https://www.mizrahi-tefahot.co.il/login/index.html#/change/pass-he';
+/** What puppeteer's own `waitForSelector` falls back to when no timeout is passed. */
+const PUPPETEER_DEFAULT_TIMEOUT = 30000;
+const POST_LOGIN_TIMEOUT = PUPPETEER_DEFAULT_TIMEOUT;
+/** The timeout the change password wait used to get, and win the race with. */
+const OLD_CHANGE_PASSWORD_TIMEOUT = 20000;
+
+interface FakePageScript {
+  /** Selector -> the moment, in ms from now, at which the element shows up. */
+  elementsAppearingAt?: Record<string, number>;
+  /** A url the page navigates to, and when it does so. */
+  navigatesTo?: { url: string; at: number };
+}
+
+/**
+ * The smallest page `postLogin` and the login result lookup can run against: a scripted set of
+ * elements and at most one navigation, both driven by timers so that fake timers control them.
+ */
+function createFakePage({ elementsAppearingAt = {}, navigatesTo }: FakePageScript): Page {
+  const present = new Set<string>();
+  let currentUrl = LOGIN_PAGE_URL;
+
+  Object.entries(elementsAppearingAt).forEach(([selector, appearsAt]) => {
+    setTimeout(() => present.add(selector), appearsAt);
+  });
+
+  if (navigatesTo) {
+    setTimeout(() => {
+      currentUrl = navigatesTo.url;
+    }, navigatesTo.at);
+  }
+
+  return {
+    url: () => currentUrl,
+    evaluate: () => Promise.resolve(currentUrl),
+    $: (selector: string) => Promise.resolve(present.has(selector) ? {} : null),
+    $$: () => Promise.resolve([]),
+    waitForSelector: (selector: string, { timeout = PUPPETEER_DEFAULT_TIMEOUT }: { timeout?: number }) =>
+      new Promise((resolve, reject) => {
+        const appearsAt = elementsAppearingAt[selector];
+        if (appearsAt !== undefined && appearsAt <= timeout) {
+          setTimeout(() => resolve({}), appearsAt);
+        } else {
+          setTimeout(
+            () =>
+              reject(new Error(`Waiting for selector \`${selector}\` failed: Waiting failed: ${timeout}ms exceeded`)),
+            timeout,
+          );
+        }
+      }),
+  } as unknown as Page;
+}
+
+describe('Mizrahi post login', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  test('resolves when the post login element appears, even after the old 20 second timeout', async () => {
+    const page = createFakePage({ elementsAppearingAt: { [afterLoginSelector]: 25000 } });
+
+    const pending = postLogin(page, POST_LOGIN_TIMEOUT);
+    let settled = false;
+    const tracked = pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+
+    await jest.advanceTimersByTimeAsync(OLD_CHANGE_PASSWORD_TIMEOUT + 1000);
+    // Under the old shortest-clock-wins race, this had already failed by now.
+    expect(settled).toBe(false);
+
+    await jest.advanceTimersByTimeAsync(5000);
+    await tracked;
+    await expect(pending).resolves.toBeUndefined();
+  });
+
+  test('resolves on the change password url, and the login result lookup calls it a change password', async () => {
+    const page = createFakePage({ navigatesTo: { url: CHANGE_PASSWORD_PAGE_URL, at: 25000 } });
+
+    const pending = postLogin(page, POST_LOGIN_TIMEOUT);
+    await jest.advanceTimersByTimeAsync(26000);
+    await expect(pending).resolves.toBeUndefined();
+
+    const scraper = new MizrahiScraper({ companyId: CompanyTypes.mizrahi, startDate: new Date(2020, 0, 1) });
+    (scraper as unknown as { page: Page }).page = page;
+    const { possibleResults } = scraper.getLoginOptions({ username: 'username', password: 'password' });
+
+    const currentUrl = await getCurrentUrl(page, true);
+    await expect(getKeyByValue(possibleResults, currentUrl, page)).resolves.toBe(LoginResults.ChangePassword);
+  });
+
+  test('resolves when the invalid password element appears', async () => {
+    const page = createFakePage({ elementsAppearingAt: { [invalidPasswordSelector]: 3000 } });
+
+    const pending = postLogin(page, POST_LOGIN_TIMEOUT);
+    await jest.advanceTimersByTimeAsync(3000);
+
+    await expect(pending).resolves.toBeUndefined();
+  });
+
+  test('names every wait, and singles out none of them, when nothing appears', async () => {
+    const page = createFakePage({});
+
+    const thrown = postLogin(page, POST_LOGIN_TIMEOUT).catch((e: unknown) => e);
+    await jest.advanceTimersByTimeAsync(POST_LOGIN_TIMEOUT + 1000);
+    const error = await thrown;
+
+    expect(error).toBeInstanceOf(TimeoutError);
+    const { message } = error as Error;
+    expect(message).toBe(POST_LOGIN_TIMEOUT_MESSAGE);
+    expect(message).toContain('post-login element');
+    expect(message).toContain('invalid-password element');
+    expect(message).toContain('change-password url');
+    // The bug: whatever went wrong, the change password wait's own timeout message was the reason given.
+    expect(message).not.toContain('waiting for url to be');
   });
 });
