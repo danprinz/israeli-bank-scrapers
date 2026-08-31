@@ -153,10 +153,6 @@ const BASE_APP_URL = 'https://mto.mizrahi-tefahot.co.il';
 const AFTER_LOGIN_BASE_URL = /https:\/\/mto\.mizrahi-tefahot\.co\.il\/OnlineApp\/.*/;
 const OSH_PAGE = '/osh/legacy/legacy-Osh-Main';
 const TRANSACTIONS_PAGE = '/osh/legacy/root-main-osh-p428New';
-const TRANSACTIONS_REQUEST_URLS = [
-  `${BASE_APP_URL}/OnlinePilot/api/SkyOSH/get428Index`,
-  `${BASE_APP_URL}/Online/api/SkyOSH/get428Index`,
-];
 const FOREIGN_CURRENCY_REQUEST_PATH = '/api/mth/getMatachTnuotYetrot';
 const TRANSACTIONS_REQUEST_PATH = '/api/SkyOSH/get428Index';
 /** `codeMatbea` sentinel that asks the server for every currency at once. */
@@ -634,6 +630,14 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
     await this.page.waitForSelector(`a[href*="${OSH_PAGE}"]`);
     await this.page.$eval(`a[href*="${OSH_PAGE}"]`, el => (el as HTMLElement).click());
     await waitUntilElementFound(this.page, `a[href*="${TRANSACTIONS_PAGE}"]`);
+
+    // The click below is what triggers the transactions request, so the wait has to be listening
+    // before it happens. The request is matched on its path alone because the app is served under
+    // more than one prefix ('Online', 'OnlinePilot'), and the one in use can change without notice.
+    const transactionsRequest = this.page.waitForRequest(request => request.url().includes(TRANSACTIONS_REQUEST_PATH));
+    // Keeps a timeout from surfacing as an unhandled rejection when the account number throws first.
+    transactionsRequest.catch(() => {});
+
     await this.page.$eval(`a[href*="${TRANSACTIONS_PAGE}"]`, el => (el as HTMLElement).click());
 
     const accountNumberElement = await this.page.$('#dropdownBasic b span');
@@ -643,18 +647,18 @@ class MizrahiScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
       throw new Error('Account number not found');
     }
 
-    const [response, apiHeaders, requestUrl] = await Promise.any(
-      TRANSACTIONS_REQUEST_URLS.map(async url => {
-        const request = await this.page.waitForRequest(url);
-        const data = createDataFromRequest(request, this.options.startDate);
-        const headers = createHeadersFromRequest(request);
+    const request = await transactionsRequest.catch(() => {
+      throw new TimeoutError(`timed out waiting for a request to ${TRANSACTIONS_REQUEST_PATH}`);
+    });
+    const requestUrl = request.url();
+    const apiHeaders = createHeadersFromRequest(request);
+    debug('found the transactions request at %s', requestUrl);
 
-        return [
-          await fetchPostWithinPage<ScrapedTransactionsResult>(this.page, url, data, headers),
-          headers,
-          url,
-        ] as const;
-      }),
+    const response = await fetchPostWithinPage<ScrapedTransactionsResult>(
+      this.page,
+      requestUrl,
+      createDataFromRequest(request, this.options.startDate),
+      apiHeaders,
     );
 
     if (!response || response.header.success === false) {
