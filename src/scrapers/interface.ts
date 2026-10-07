@@ -24,6 +24,20 @@ export type ScraperCredentials =
 
 export type OptInFeatures =
   | 'isracard-amex:skipAdditionalTransactionInformation'
+  /**
+   * Do not open the card-list page to read each card's balance. Saves a page load per scrape,
+   * and leaves `balance`, `balanceDate` and `cardFrame` unset. The figure read there is credit
+   * used against the card's frame, which is not the next charge, so a consumer that compares
+   * `balance` against its own ledger may prefer not to receive it at all.
+   */
+  | 'isracard-amex:skipCardBalances'
+  /**
+   * When neither the card nor its account reports a next total debit, leave `balance` unset
+   * rather than deriving it as `frameLimitForCardAmount - fictiveMaxAccAmt`. That fallback
+   * measures credit used against the frame, not the next charge the other two sources report,
+   * so the same field would otherwise carry two meanings depending on which source answered.
+   */
+  | 'visa-cal:skipFrameLimitBalanceFallback'
   | 'mizrahi:pendingIfNoIdentifier'
   | 'mizrahi:pendingIfHasGenericDescription'
   | 'mizrahi:pendingIfTodayTransaction'

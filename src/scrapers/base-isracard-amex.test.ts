@@ -1,4 +1,48 @@
-import { parseCardListBalances } from './base-isracard-amex';
+import { type Page } from 'puppeteer';
+import { fetchCardBalances, parseCardListBalances } from './base-isracard-amex';
+
+const CARD_LIST_PAGE_URL = 'https://digital.isracard.co.il/personalarea/cardlist/?WebPage=true';
+const CARD_LIST_TEXT = `
+  עבור כרטיס שמסתיים ב7392
+  ניצלת עד כה 9,564.99 מתוך מסגרת האשראי 15,500 נכון לתאריך 10/08/2026
+`;
+
+/** A page that serves the card-list text and records every navigation it is asked to make. */
+function createCardListPage() {
+  const visited: string[] = [];
+  const page = {
+    goto: (url: string) => {
+      visited.push(url);
+      return Promise.resolve(null);
+    },
+    url: () => visited[visited.length - 1] ?? 'about:blank',
+    waitForFunction: () => Promise.resolve(),
+    evaluate: () => Promise.resolve(CARD_LIST_TEXT),
+  } as unknown as Page;
+  return { page, visited };
+}
+
+describe('fetchCardBalances', () => {
+  test('reads the card-list page by default', async () => {
+    const { page, visited } = createCardListPage();
+
+    const balances = await fetchCardBalances(page, CARD_LIST_PAGE_URL, {});
+
+    expect(visited).toEqual([CARD_LIST_PAGE_URL]);
+    expect(balances.get('7392')?.balance).toBe(-9564.99);
+  });
+
+  test('never opens the card-list page under isracard-amex:skipCardBalances', async () => {
+    const { page, visited } = createCardListPage();
+
+    const balances = await fetchCardBalances(page, CARD_LIST_PAGE_URL, {
+      optInFeatures: ['isracard-amex:skipCardBalances'],
+    });
+
+    expect(visited).toEqual([]);
+    expect(balances.size).toBe(0);
+  });
+});
 
 describe('parseCardListBalances', () => {
   test('parses card balance, balance date, and credit frame from the card-list page', () => {

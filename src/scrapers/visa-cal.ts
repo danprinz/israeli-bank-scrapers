@@ -221,13 +221,23 @@ function isCardPendingTransactionDetails(
   return (result as CardPendingTransactionDetails).result !== undefined;
 }
 
-function getBalanceAmount(frame: CardLevelFrame | undefined, accountGroup: IssuedCardsGroup | undefined) {
+export function getBalanceAmount(
+  frame: Pick<CardLevelFrame, 'nextTotalDebit'> | undefined,
+  accountGroup:
+    | Pick<IssuedCardsGroup, 'nextTotalDebitForAccount' | 'frameLimitForCardAmount' | 'fictiveMaxAccAmt'>
+    | undefined,
+  scraperOptions: Pick<ScraperOptions, 'optInFeatures'> = {},
+) {
   if (frame?.nextTotalDebit != null) {
     return frame.nextTotalDebit;
   }
 
   if (accountGroup?.nextTotalDebitForAccount != null) {
     return accountGroup.nextTotalDebitForAccount;
+  }
+
+  if (scraperOptions.optInFeatures?.includes('visa-cal:skipFrameLimitBalanceFallback')) {
+    return undefined;
   }
 
   if (accountGroup?.frameLimitForCardAmount == null || accountGroup.fictiveMaxAccAmt == null) {
@@ -632,7 +642,7 @@ class VisaCalScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
         ? filterOldTransactions(transactions, moment(startDate), this.options.combineInstallments || false)
         : transactions;
 
-    const balanceAmount = getBalanceAmount(frame, accountGroup);
+    const balanceAmount = getBalanceAmount(frame, accountGroup, this.options);
 
     const result: TransactionsAccount = {
       txns,

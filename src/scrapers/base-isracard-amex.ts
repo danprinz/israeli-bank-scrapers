@@ -354,7 +354,16 @@ async function fetchTransactions(
   return {};
 }
 
-async function fetchCardBalances(page: Page, cardListPageUrl: string): Promise<Map<string, ScrapedCardBalance>> {
+export async function fetchCardBalances(
+  page: Page,
+  cardListPageUrl: string,
+  scraperOptions: Pick<ScraperOptions, 'optInFeatures'>,
+): Promise<Map<string, ScrapedCardBalance>> {
+  if (scraperOptions.optInFeatures?.includes('isracard-amex:skipCardBalances')) {
+    debug('skipping card balances (isracard-amex:skipCardBalances)');
+    return new Map();
+  }
+
   try {
     debug(`opening card balance page ${cardListPageUrl}`);
 
@@ -468,7 +477,7 @@ async function fetchAllTransactions(
     companyServiceOptions,
     allMonths,
   );
-  const cardBalances = await fetchCardBalances(page, companyServiceOptions.cardListPageUrl);
+  const cardBalances = await fetchCardBalances(page, companyServiceOptions.cardListPageUrl, options);
   const combinedTxns: Record<string, Transaction[]> = {};
 
   finalResult.forEach(result => {
