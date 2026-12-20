@@ -197,7 +197,6 @@ describe('getTransactionIdentifier', () => {
         getTransactionIdentifier(createRow({ IsTodayTransaction: false }), true),
       );
     });
-    });
   });
 });
 
